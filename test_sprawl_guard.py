@@ -1241,6 +1241,232 @@ class GitAwareOrphans(Base):
         self.assertIn("2 created; 1 new file(s) not referenced", msg)
 
 
+class FolderFamilies(Base):
+    """afcl/, afcl-baseline/, afcl-fedprox/ ...: one project spread over sibling folders."""
+
+    def bash(self, command, cwd=None, env=None):
+        payload = {"session_id": self.session, "cwd": str(cwd or self.root), "hook_event_name": "PreToolUse",
+                   "tool_name": "Bash", "tool_input": {"command": command}}
+        return run("pre-bash", payload, env)
+
+    def family(self):
+        for d in ("afcl/src", "afcl-baseline", "afcl-fedprox"):
+            (self.root / d).mkdir(parents=True)
+
+    def test_write_into_new_sibling_folder_asks(self):
+        self.family()
+        out = self.write("afcl-dro/train.py", CODE)
+        self.assertEqual(self.decision(out), "confirm")
+        self.assertIn("'afcl/dro/'", self.reason(out))
+        self.assertIn("exp/dro", self.reason(out))
+
+    def test_write_inside_existing_project_allowed(self):
+        self.family()
+        self.assertIsNone(self.write("afcl/dro/train.py", CODE))
+        self.assertIsNone(self.write("afcl-baseline/run.py", CODE))
+
+    def test_plain_project_folder_is_the_fix(self):
+        for d in ("afcl-baseline", "afcl-fedprox"):
+            (self.root / d).mkdir()
+        self.assertIsNone(self.write("afcl/train.py", CODE))
+
+    def test_unrelated_and_generic_names_allowed(self):
+        self.family()
+        (self.root / "data-raw").mkdir()
+        self.assertIsNone(self.write("titan/train.py", CODE))
+        self.assertIsNone(self.write("data-clean/a.py", CODE))  # 'data' is too common to form a family
+
+    def test_retry_after_user_agrees_gets_prompt(self):
+        self.family()
+        self.assertEqual(self.decision(self.write("afcl-dro/train.py", CODE)), "confirm")
+        self.assertEqual(self.decision(self.write("afcl-dro/train.py", CODE)), "ask")
+
+    def test_unattended_allowed(self):
+        self.family()
+        self.assertIsNone(self.write("afcl-dro/train.py", CODE, env={"SPRAWL_GUARD_UNATTENDED": "1"}))
+
+    def test_off(self):
+        self.config(folder_families="off")
+        self.family()
+        self.assertIsNone(self.write("afcl-dro/train.py", CODE))
+
+    def test_strict_denies(self):
+        self.config(profile="strict")
+        self.family()
+        self.assertEqual(self.decision(self.write("afcl-dro/train.py", CODE)), "deny")
+
+    def test_family_ignore(self):
+        self.config(family_ignore=["afcl"])
+        self.family()
+        self.assertIsNone(self.write("afcl-dro/train.py", CODE))
+
+    def test_sibling_of_project_root(self):
+        # session started inside afcl/, Claude writes ../afcl-dro/train.py
+        self.family()
+        payload = {"session_id": self.session, "cwd": str(self.root / "afcl"), "tool_name": "Write",
+                   "tool_input": {"file_path": str(self.root / "afcl-dro" / "train.py"), "content": CODE}}
+        self.assertEqual(self.decision(run("pre-write", payload)), "confirm")
+        # other folders outside the project stay unchecked
+        payload["tool_input"]["file_path"] = str(self.root / "other" / "x.py")
+        self.assertIsNone(run("pre-write", payload))
+
+    def test_bash_mkdir_blocks_and_retry_prompts(self):
+        self.family()
+        out = self.bash("mkdir -p afcl-dro/src")
+        self.assertEqual(self.decision(out), "confirm")
+        self.assertIn("existing project folder", self.reason(out))
+        self.assertEqual(self.decision(self.bash("mkdir -p afcl-dro/src")), "ask")
+
+    def test_bash_git_clone_and_worktree(self):
+        self.family()
+        self.assertEqual(self.decision(self.bash("git clone git@github.com:nyla111/afcl.git afcl-dro")), "confirm")
+        out = self.bash("cd .. && git clone https://github.com/nyla111/afcl", cwd=self.root / "afcl-baseline")
+        self.assertIsNone(out)  # clones into afcl/, which exists: not a new folder
+        out = self.bash("git worktree add -b exp/dro ../afcl-dro", cwd=self.root / "afcl")
+        self.assertEqual(self.decision(out), "confirm")
+        self.assertEqual(self.decision(self.bash("cp -r afcl afcl-copy")), "confirm")
+
+    def test_bash_ok_commands(self):
+        self.family()
+        self.assertIsNone(self.bash("mkdir -p afcl/dro && git worktree add afcl/.worktrees/dro"))
+        self.assertIsNone(self.bash("mkdir -m 755 results-x"))
+        self.assertIsNone(self.bash("mkdir \"$HOME/afcl-x\" afcl-$NAME"))
+
+    def test_bash_report_mode_only_records(self):
+        self.config(bash_check="report")
+        self.family()
+        self.assertIsNone(self.bash("mkdir afcl-dro"))
+
+    def test_bash_unattended_allowed_with_note(self):
+        self.family()
+        out = self.bash("mkdir afcl-dro", env={"SPRAWL_GUARD_UNATTENDED": "1"})
+        self.assertEqual(self.decision(out), "warn")
+
+
+class Workspace(Base):
+    """Claude Code started in a folder that holds several projects (home folder, ~/code)."""
+
+    def make(self):
+        for d in ("afcl", "afcl-baseline", "titan", "precis"):
+            self.touch(f"{d}/requirements.txt")
+
+    def session_start(self, source="startup"):
+        return run("session-start", {"session_id": self.session, "cwd": str(self.root), "source": source})
+
+    def test_project_list_instead_of_file_index(self):
+        self.make()
+        out = self.session_start()
+        ctx = out["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("holds several projects", ctx)
+        self.assertIn("afcl: 'afcl/', 'afcl-baseline/'", ctx)
+        self.assertIn("other projects: 'precis/', 'titan/'", ctx)
+        self.assertNotIn("Existing project files", ctx)
+        self.assertIn("Start Claude Code inside one project folder", out["systemMessage"])
+
+    def test_notice_only_at_startup(self):
+        self.make()
+        self.assertNotIn("systemMessage", self.session_start("resume"))
+
+    def test_ordinary_project_is_not_a_workspace(self):
+        self.touch("src/model.py")
+        self.touch("requirements.txt")
+        self.touch("tests/test_x.py")
+        out = self.session_start()
+        self.assertNotIn("holds several projects", out["hookSpecificOutput"]["additionalContext"])
+        self.assertNotIn("systemMessage", out)
+
+    @unittest.skipUnless(HAS_GIT, "git not installed")
+    def test_git_repo_with_subprojects_is_not_a_workspace(self):
+        self.make()
+        init_git(self.root)
+        self.assertNotIn("systemMessage", self.session_start())
+
+    def test_off(self):
+        self.config(workspace_check=False)
+        self.make()
+        out = self.session_start()
+        self.assertNotIn("holds several projects", out["hookSpecificOutput"]["additionalContext"])
+
+    def test_subagents_get_the_project_list(self):
+        self.make()
+        out = run("subagent-start", {"session_id": self.session, "cwd": str(self.root)})
+        self.assertIn("holds several projects", out["hookSpecificOutput"]["additionalContext"])
+
+    def test_tidy_lists_project_copy_folders_only(self):
+        self.make()
+        self.touch("titan/train_v2.py", CODE)
+        self.touch("titan/train.py", CODE)
+        text = tidy(self.root)
+        self.assertIn("only its project folders were checked", text)
+        self.assertIn("'afcl': 2 folders, main folder 'afcl/'", text)
+        self.assertNotIn("train_v2.py", text)
+        self.assertIn("train_v2.py", tidy(self.root, "titan"))  # inside a project: files as before
+
+    def test_tidy_json_has_families(self):
+        self.make()
+        res = json.loads(tidy(self.root, "--json"))
+        self.assertEqual(res["families"][0]["name"], "afcl")
+        self.assertEqual([f["path"] for f in res["families"][0]["folders"]], ["afcl", "afcl-baseline"])
+
+
+class ScanLimit(Base):
+    """The turn summary used to vanish without a word when the folder was too big to scan."""
+
+    def test_says_once_why_nothing_is_counted(self):
+        env = {"SPRAWL_GUARD_MAX_SCAN_FILES": "5"}
+        for i in range(8):
+            self.touch(f"data/f{i}.txt")
+        run("session-start", {"session_id": self.session, "cwd": str(self.root), "source": "startup"}, env)
+        self.touch("new.py")
+        msg = run("stop", {"session_id": self.session, "cwd": str(self.root)}, env)["systemMessage"]
+        self.assertIn("not counted", msg)
+        self.assertIn("over 5 files", msg)
+        self.assertIn("inside the project folder", msg)
+        self.touch("new2.py")
+        self.assertIsNone(run("stop", {"session_id": self.session, "cwd": str(self.root)}, env))
+
+    def test_counts_normally_under_the_limit(self):
+        self.start()
+        self.touch("new.py")
+        self.assertIn("1 created", self.stop()["systemMessage"])
+
+
+def doctor(root, env=None):
+    e = {k: v for k, v in os.environ.items() if not k.startswith(("SPRAWL_GUARD", "CLAUDE_PROJECT_DIR"))}
+    e["SPRAWL_GUARD_HOME"] = tempfile.mkdtemp(prefix="sprawl-guard-doctor-")
+    e["CLAUDE_PROJECT_DIR"] = str(root)
+    e.update(env or {})
+    res = subprocess.run([sys.executable, str(SCRIPT), "doctor"], capture_output=True, env=e,
+                         cwd=str(root), timeout=60)
+    assert res.returncode == 0, res.stderr.decode()
+    return res.stdout.decode(), e["SPRAWL_GUARD_HOME"]
+
+
+class Doctor(Base):
+    def test_fresh_setup(self):
+        text, _ = doctor(self.root)
+        self.assertIn("no hooks found", text)
+        self.assertIn("none recorded", text)
+        self.assertIn("Turn summary scan: ", text)
+
+    def test_finds_manual_install_and_hook_runs(self):
+        home = tempfile.mkdtemp(prefix="sprawl-guard-doctor-")
+        Path(home, "settings.json").write_text('{"hooks": {"Stop": [{"hooks": [{"args": ["sprawl_guard.py"]}]}]}}')
+        env = {"SPRAWL_GUARD_HOME": home}
+        run("session-start", {"session_id": self.session, "cwd": str(self.root), "source": "startup"}, env)
+        run("stop", {"session_id": self.session, "cwd": str(self.root)}, env)
+        text, _ = doctor(self.root, env)
+        self.assertIn("manual, all projects", text)
+        self.assertIn("Last stop hook:", text)
+        self.assertIn("(counted)", text)
+
+    def test_too_big_folder_explained(self):
+        for i in range(8):
+            self.touch(f"f{i}.txt")
+        text, _ = doctor(self.root, {"SPRAWL_GUARD_MAX_SCAN_FILES": "5"})
+        self.assertIn("stops early here (over 5 files)", text)
+
+
 class Installer(unittest.TestCase):
     def test_install_and_uninstall_keep_other_settings(self):
         installer = Path(__file__).resolve().parent / "install.py"

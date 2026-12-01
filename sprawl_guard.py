@@ -3,13 +3,15 @@
 
 One script, seven hook events (pass the event as the first argument):
   pre-write      PreToolUse on Write/Edit - protected paths for every write or edit;
-                 all other rules for every NEW file created with Write
+                 all other rules for every NEW file (and new folder) created with Write
   pre-bash       PreToolUse on Bash       - the same rules for files a shell command creates
-                                           (>, >>, tee, touch, cp, python open(..., 'w')); bash_check
+                                           (>, >>, tee, touch, cp, python open(..., 'w')); bash_check;
+                                           new project-copy folders (mkdir, git clone, git worktree add, cp -r)
   post-write     PostToolUse on Write/Edit - prose check of text Claude wrote into docs
   prompt         UserPromptSubmit         - records the prompt (named files, unattended mode) and snapshots
                                            the project for the turn summary; silent by default
   session-start  SessionStart             - snapshots the workspace; adds the session rules and file index
+                                           (or the project list, when started in a folder that holds several projects)
   subagent-start SubagentStart            - gives subagents the same session rules
   stop           Stop                     - end-of-turn summary of files created, edited and deleted (turn_check)
 
@@ -18,6 +20,7 @@ Command line (not a hook):
   profile [name] [--global]               - show or set the profile; used by the /sprawl command
   prose FILE...                           - run the prose check on files and print the findings
   stats [--days N] [--all] [--json]       - what sprawl-guard caught in this project
+  doctor                                  - is sprawl-guard installed and running here; why a summary is missing
 
 Rule modes:
   deny     blocked; Claude fixes it itself (merge into the original, rename, use the scratchpad)
@@ -47,7 +50,7 @@ import time
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 TAG = "sprawl-guard"
 
 # ---------------------------------------------------------------------------
@@ -70,6 +73,7 @@ DEFAULT_CONFIG = {
     "generic_names": "deny",      # utils2.py, misc.py, names containing dates
     "outputs_files": "warn",      # logs, checkpoints, results outside the outputs folder
     "root_files": "off",          # new code files at the project root when code folders exist
+    "folder_families": "confirm", # new afcl-<desc>/ folder next to existing afcl/, afcl-old/ -> one project folder
     # --- thresholds ---
     "file_budget": 10,            # new files per session before each further one needs approval (0 = off)
     "file_budget_mode": "ask",
@@ -91,6 +95,9 @@ DEFAULT_CONFIG = {
     "subagent_rules": True,       # give subagents the same session rules
     "file_index": True,           # list existing project files at session start, so Claude edits instead of adding
     "file_index_max_files": 300,  # above this, the index lists folders with file counts only
+    "workspace_check": True,      # started in a folder that holds several projects: list them, keep work inside one
+    "workspace_min_projects": 3,  # project folders (git repo or project file) that make a folder a workspace
+    "family_ignore": [],          # extra folder-name prefixes that never form a family, e.g. ["paper"]
     # --- prose check: text Claude writes into docs ---
     "prose": "warn",              # off | warn (clear tells only) | strict (adds the noisier patterns)
     "prose_extensions": [".md", ".mdx", ".markdown", ".rst", ".txt"],
@@ -178,13 +185,13 @@ PROFILES = {
     "relaxed": {
         "versioned_files": "warn", "similar_files": "warn", "oneoff_scripts": "warn",
         "long_names": "warn", "generic_names": "warn", "report_files": "warn",
-        "file_budget": 0, "prose": "off", "bash_check": "report",
+        "file_budget": 0, "prose": "off", "bash_check": "report", "folder_families": "warn",
     },
     "default": {},
     "strict": {
         "versioned_no_base": "confirm", "sibling_names": "confirm", "other_docs": "confirm",
         "outputs_files": "deny", "root_files": "warn", "file_budget": 6,
-        "turn_check": "list", "prose": "strict", "bash_check": "block",
+        "turn_check": "list", "prose": "strict", "bash_check": "block", "folder_families": "deny",
     },
 }
 
@@ -320,6 +327,32 @@ def log_event(st: dict, root: Path, text: str) -> None:
         guard_home().mkdir(parents=True, exist_ok=True)
         with open(log_path(), "a", encoding="utf-8") as f:
             f.write(f"{datetime.now().isoformat(timespec='seconds')}\t{root}\t{text}\n")
+    except OSError:
+        pass
+
+
+def heartbeat_path() -> Path:
+    return guard_home() / "sprawl-guard-heartbeat.json"
+
+
+def heartbeat(event: str, root: Path, result: str) -> None:
+    """Last run of the session-start and stop hooks, so `doctor` can tell whether hooks run at all."""
+    try:
+        data: dict = {}
+        try:
+            with open(heartbeat_path(), encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                data = loaded
+        except (OSError, ValueError):
+            pass
+        data[event] = {"t": datetime.now().isoformat(timespec="seconds"), "root": str(root),
+                       "result": result, "version": VERSION}
+        guard_home().mkdir(parents=True, exist_ok=True)
+        tmp = heartbeat_path().with_name(f"sprawl-guard-heartbeat.{os.getpid()}.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=1)
+        os.replace(tmp, heartbeat_path())
     except OSError:
         pass
 
@@ -670,6 +703,153 @@ def judge_new_file(target: Path, rel: str, cfg: dict, scratchpad: str | None, co
 
 
 # ---------------------------------------------------------------------------
+# Folder families (afcl/, afcl-baseline/, afcl-fedprox/ ...) and workspace folders
+# ---------------------------------------------------------------------------
+
+# Leading words that are too common to say two folders belong to one project.
+FAMILY_STOP = {
+    "src", "lib", "libs", "data", "dataset", "datasets", "test", "tests", "doc", "docs", "new", "old",
+    "my", "the", "tmp", "temp", "build", "dist", "out", "output", "outputs", "log", "logs", "run",
+    "runs", "app", "apps", "web", "api", "config", "configs", "script", "scripts", "notebook",
+    "notebooks", "model", "models", "util", "utils", "tool", "tools", "backup", "backups", "copy",
+    "archive", "results", "result", "assets", "static", "public", "private", "local", "shared",
+}
+
+PROJECT_MARKERS = (
+    ".git", "pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "environment.yml",
+    "package.json", "Cargo.toml", "go.mod", "CMakeLists.txt", "Makefile", "pom.xml", "build.gradle",
+)
+
+
+def family_key(name: str, cfg: dict) -> str | None:
+    """'afcl-fedprox' -> 'afcl', 'afcl2' -> 'afcl'. None for hidden or too generic names."""
+    if not name or name.startswith("."):
+        return None
+    first = re.split(r"[-_. ]+", name.lower())[0]
+    key = re.sub(r"v?\d+$", "", first)
+    stop = FAMILY_STOP | {str(w).lower() for w in cfg.get("family_ignore", [])}
+    if len(key) < 3 or key in stop:
+        return None
+    return key
+
+
+def first_missing(path: Path) -> Path | None:
+    """The topmost folder of `path` (itself included) that does not exist yet."""
+    last = None
+    p = path
+    while not p.exists():
+        last = p
+        if p.parent == p:
+            return None
+        p = p.parent
+    return last
+
+
+def sub_dirs(folder: Path, cfg: dict) -> list[str]:
+    try:
+        return sorted(e.name for e in os.scandir(folder)
+                      if e.is_dir(follow_symlinks=False) and not skip_dir(e.name, cfg))
+    except OSError:
+        return []
+
+
+def shown(items: list[str], limit: int = 4, fmt: str = "'{}/'") -> str:
+    out = ", ".join(fmt.format(i) for i in items[:limit])
+    return out + (f" (+{len(items) - limit} more)" if len(items) > limit else "")
+
+
+def judge_new_folder(new_dir: Path, cfg: dict) -> list[dict]:
+    """Finding for a new folder whose name says it is one more copy of a project next to it."""
+    mode = cfg.get("folder_families", "confirm")
+    if SEVERITY.get(mode, 0) == 0:
+        return []
+    name = new_dir.name
+    key = family_key(name, cfg)
+    if key is None or name.lower() == key:
+        return []  # creating the plain project folder itself is the fix, not sprawl
+    siblings = [d for d in sub_dirs(new_dir.parent, cfg) if d != name and family_key(d, cfg) == key]
+    if not siblings:
+        return []
+    home = next((d for d in siblings if d.lower() == key), None)
+    desc = re.sub(r"^[-_. ]+", "", name[len(key):]) or name
+    dest = f"{home or key}/{desc}/"
+    branch = re.sub(r"[^a-z0-9]+", "-", desc.lower()).strip("-") or "new"
+    issue = (f"'{name}/' would be a new folder next to {len(siblings)} existing '{key}' folder(s) "
+             f"({shown(siblings)}).")
+    fix = (f"Keep one project in one folder: put this work in '{dest}'"
+           + ("" if home else f" (create '{key}/' as the project folder)")
+           + f", or, if it is a variant of the same code, use a git branch (exp/{branch}) in the existing "
+           f"project instead of a new '{key}-<name>' folder.")
+    return [{"mode": mode, "kind": "family", "issue": issue, "fix": fix, "soften": True, "ref": None,
+             "alt": [f"put it in '{dest}'", f"use a git branch exp/{branch} in the existing project"]}]
+
+
+def is_project_dir(path: Path) -> bool:
+    return any((path / m).exists() for m in PROJECT_MARKERS)
+
+
+def in_git_repo(root: Path) -> bool:
+    try:
+        return git(root, "rev-parse", "--is-inside-work-tree").returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def workspace_info(root: Path, cfg: dict) -> dict | None:
+    """When `root` is a folder that holds several projects (your home folder, ~/code) rather than
+    one project: its sub-folders grouped by family. None for an ordinary project folder."""
+    if not cfg.get("workspace_check", True):
+        return None
+    try:
+        is_home = norm(root) == norm(Path.home().resolve())
+    except (OSError, RuntimeError):
+        is_home = False
+    if not is_home and in_git_repo(root):
+        return None
+    dirs = sub_dirs(root, cfg)[:500]
+    projects = [d for d in dirs if is_project_dir(root / d)]
+    if not is_home and len(projects) < int(cfg.get("workspace_min_projects", 3)):
+        return None
+    families: dict[str, list[str]] = {}
+    for d in dirs:
+        key = family_key(d, cfg)
+        if key:
+            families.setdefault(key, []).append(d)
+    families = {k: v for k, v in families.items() if len(v) > 1}
+    return {"root": str(root), "home": is_home, "dirs": dirs, "projects": projects, "families": families}
+
+
+def workspace_text(ws: dict) -> str:
+    """Session rules for a workspace folder: work inside the project the task is about."""
+    grouped = {d for members in ws["families"].values() for d in members}
+    lines: list[str] = []
+    for key, members in sorted(ws["families"].items()):
+        lines.append(f"{key}: {shown(members, 12)}")
+    singles = [d for d in ws["projects"] if d not in grouped]
+    if singles:
+        lines.append("other projects: " + shown(singles, 40))
+    text = (f"This session started in '{ws['root']}', a folder that holds several projects, not inside one "
+            "project. Work inside the existing project folder the task is about. Do not create a new "
+            "top-level folder for a task unless the user asks for a new project; a new experiment or "
+            "variant of an existing project goes inside that project (a subfolder, a config entry or a "
+            "git branch), not into a new '<project>-<name>' folder next to it.")
+    if lines:
+        text += "\nProject folders here:\n" + "\n".join(lines[:60])
+    return text[:6000]
+
+
+def workspace_notice(ws: dict) -> str:
+    """One line for the user: why the checks and the turn summary work best inside a project."""
+    fam = ""
+    if ws["families"]:
+        key, members = max(ws["families"].items(), key=lambda kv: len(kv[1]))
+        fam = f", including {len(members)} '{key}' folders"
+    return (f"sprawl-guard: this session runs in {ws['root']}, which holds {len(ws['projects'])} project "
+            f"folder(s){fam}. Start Claude Code inside one project folder for the full checks and the "
+            f"turn summary.")
+
+
+# ---------------------------------------------------------------------------
 # Git checkpoint (local commit only, never push)
 # ---------------------------------------------------------------------------
 
@@ -760,12 +940,18 @@ def handle_pre_write(data: dict, cfg: dict) -> None:
     if not target.is_absolute():
         target = Path(data.get("cwd") or root) / target
     target = target.resolve()
-    if not is_within(target, root):
+    inside = is_within(target, root)
+    # A new folder next to the project (../afcl-new/ from inside afcl/) is checked as a folder family.
+    new_dir = first_missing(target.parent) if tool == "Write" and not target.exists() else None
+    beside = (not inside and new_dir is not None and norm(new_dir.parent) == norm(root.parent)
+              and family_key(new_dir.name, cfg) is not None
+              and family_key(new_dir.name, cfg) == family_key(root.name, cfg))
+    if not inside and not beside:
         return  # writing outside the project is never sprawl
     rel = rel_of(target, root)
 
     # Protected paths: no write or edit of any kind, new or existing file.
-    pattern = protected_match(rel, cfg)
+    pattern = protected_match(rel, cfg) if inside else None
     if pattern:
         record(cfg, root, data.get("session_id") or "", "write", "protected", "blocked", rel)
         emit(pre_tool("deny",
@@ -787,7 +973,11 @@ def handle_pre_write(data: dict, cfg: dict) -> None:
     st = load_state(sid)
     unattended = truthy_env("SPRAWL_GUARD_UNATTENDED") or bool(st.get("unattended"))
     named, asked = requested(target, st.get("prompt", ""), cfg)
-    findings = judge_new_file(target, rel, cfg, scratchpad, tool_input.get("content") or "", root)
+    findings = judge_new_file(target, rel, cfg, scratchpad, tool_input.get("content") or "", root) if inside else []
+    if new_dir is not None and not any(skip_dir(p, cfg) for p in rel.split("/")[:-1] if p != ".."):
+        findings += judge_new_folder(new_dir, cfg)
+        if new_dir.name.lower() in st.get("prompt", ""):
+            named = True  # the user named the folder: ask them instead of fixing it silently
 
     # Something the user explicitly asked for is never silently fixed: ask them instead.
     for f in findings:
@@ -891,7 +1081,8 @@ def handle_prompt(data: dict, cfg: dict) -> None:
                                      "additionalContext": rules_text(cfg, project_root(data))}})
 
 
-MAX_SCAN_FILES = 50000
+MAX_SCAN_FILES = int(os.environ.get("SPRAWL_GUARD_MAX_SCAN_FILES") or 50000)  # env: for tests
+LAST_SCAN: dict = {}  # how the last scan_files call went: files, seconds, stopped ("files" | "time" | None)
 
 
 def scan_files(root: Path, cfg: dict, budget: float = 3.0) -> tuple[dict[str, list[int]], bool]:
@@ -901,9 +1092,17 @@ def scan_files(root: Path, cfg: dict, budget: float = 3.0) -> tuple[dict[str, li
     def keep(rel: str) -> bool:
         return not any(skip_dir(part, cfg) for part in rel.split("/")[:-1])
 
-    deadline = time.monotonic() + budget
+    start = time.monotonic()
+    deadline = start + budget
     out: dict[str, list[int]] = {}
     rels: set[str] | None = None
+
+    def done(complete: bool, stopped: str | None = None) -> tuple[dict[str, list[int]], bool]:
+        LAST_SCAN.clear()
+        LAST_SCAN.update({"files": len(out), "seconds": round(time.monotonic() - start, 2),
+                          "stopped": None if complete else stopped, "git": rels is not None})
+        return out, complete
+
     try:
         res = subprocess.run(
             ["git", "-C", str(root), "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
@@ -915,17 +1114,17 @@ def scan_files(root: Path, cfg: dict, budget: float = 3.0) -> tuple[dict[str, li
         rels = None
     if rels is not None:
         if len(rels) > MAX_SCAN_FILES:
-            return out, False
+            return done(False, "files")
         for i, rel in enumerate(sorted(rels)):
             if i % 256 == 0 and time.monotonic() > deadline:
-                return out, False
+                return done(False, "time")
             try:
                 s = os.stat(os.path.join(root, rel))
             except OSError:
                 continue  # tracked but deleted from disk
             if stat.S_ISREG(s.st_mode):
                 out[rel] = [s.st_mtime_ns, s.st_size]
-        return out, True
+        return done(True)
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if not skip_dir(d, cfg)]
         rel_dir = os.path.relpath(dirpath, root)
@@ -937,9 +1136,11 @@ def scan_files(root: Path, cfg: dict, budget: float = 3.0) -> tuple[dict[str, li
                 continue
             if stat.S_ISREG(s.st_mode):
                 out[rel] = [s.st_mtime_ns, s.st_size]
-        if len(out) > MAX_SCAN_FILES or time.monotonic() > deadline:
-            return out, False
-    return out, True
+        if len(out) > MAX_SCAN_FILES:
+            return done(False, "files")
+        if time.monotonic() > deadline:
+            return done(False, "time")
+    return done(True)
 
 
 def list_files(root: Path, cfg: dict) -> set[str]:
@@ -971,7 +1172,8 @@ def save_snapshot(session_id: str, files: dict, complete: bool) -> None:
         p = snapshot_path(session_id)
         tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"files": files, "complete": complete}, f)
+            json.dump({"files": files, "complete": complete,
+                       "stopped": None if complete else LAST_SCAN.get("stopped")}, f)
         os.replace(tmp, p)
     except OSError:
         pass
@@ -1095,23 +1297,36 @@ def handle_session_start(data: dict, cfg: dict) -> None:
             files, complete = snap.get("files") or {}, bool(snap.get("complete", True))
     parts: list[str] = []
     reminder = cfg.get("reminder", "session")
+    ws = workspace_info(root, cfg)
     if reminder in ("session", "always") or (reminder == "compact" and source == "compact"):
         parts.append(rules_text(cfg, root))
-    if cfg.get("file_index", True) and source != "resume":  # a resumed session already has its index
+        if ws is not None:
+            parts.append(workspace_text(ws))
+    if ws is None and cfg.get("file_index", True) and source != "resume":  # a resumed session has its index
         if files is None:
             files, complete = scan_files(root, cfg, budget=2.0)
         if complete:
             index = file_index(list(files), int(cfg.get("file_index_max_files", 300)))
             if index:
                 parts.append(index)
+    heartbeat("session-start", root, "workspace folder" if ws is not None else "project folder")
+    out: dict = {}
     if parts:
-        emit({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "\n\n".join(parts)}})
+        out["hookSpecificOutput"] = {"hookEventName": "SessionStart", "additionalContext": "\n\n".join(parts)}
+    if ws is not None and source == "startup":
+        out["systemMessage"] = workspace_notice(ws)
+    if out:
+        emit(out)
 
 
 def handle_subagent_start(data: dict, cfg: dict) -> None:
     if cfg.get("subagent_rules", True) and cfg.get("reminder", "session") != "off":
-        emit({"hookSpecificOutput": {"hookEventName": "SubagentStart",
-                                     "additionalContext": rules_text(cfg, project_root(data))}})
+        root = project_root(data)
+        text = rules_text(cfg, root)
+        ws = workspace_info(root, cfg)
+        if ws is not None:
+            text += "\n\n" + workspace_text(ws)
+        emit({"hookSpecificOutput": {"hookEventName": "SubagentStart", "additionalContext": text}})
 
 
 def names(items: list[str], limit: int = 10) -> str:
@@ -1132,15 +1347,32 @@ def handle_stop(data: dict, cfg: dict) -> None:
     new: list[str] = []
     edited: list[str] = []
     deleted: list[str] = []
+    current: dict = {}
+    skipped = ""
+    result = "off"
     if mode != "off":
         previous = load_snapshot(sid, st)
         current, complete = take_snapshot(sid, root, cfg)
         # an unfinished scan on either side would report false changes, so it reports none
         if previous is not None and previous.get("complete", True) and complete:
             new, edited, deleted = compare(previous["files"], current)
+            result = "counted"
+        elif previous is None:
+            result = "no snapshot from the start of the turn"
+        else:
+            stopped = (LAST_SCAN.get("stopped") if not complete else previous.get("stopped")) or "time"
+            why = (f"over {MAX_SCAN_FILES:,} files" if stopped == "files"
+                   else "the file scan took longer than 3 seconds")
+            result = f"not counted: {why}"
+            if not st.get("scan_noted"):  # say it once per session, not every turn
+                st["scan_noted"] = True
+                skipped = (f"Files this turn: not counted, {root} is too big to scan ({why}). "
+                           "Start Claude Code inside the project folder to get this summary")
+    heartbeat("stop", root, result)
     st.pop("snapshot", None)
     # files that were blocked this turn but exist now: Claude got around the block (shell, other tool)
-    around = sorted((rel, kind) for rel, kind in st.pop("blocked", {}).items() if (root / rel).is_file())
+    around = sorted((rel, kind) for rel, kind in st.pop("blocked", {}).items()
+                    if (root / rel).is_file() or (rel.endswith("/") and (root / rel).is_dir()))
     for rel, kind in around:
         record(cfg, root, sid, "turn", kind, "created_after_block", rel)
     save_state(sid, st)
@@ -1154,7 +1386,7 @@ def handle_stop(data: dict, cfg: dict) -> None:
               "throwaway ones; keep files the user explicitly asked for. Then say which you kept."})
         return
 
-    parts = []
+    parts = [skipped] if skipped else []
     counts = [f"{len(items)} {label}" for items, label in
               ((new, "created"), (edited, "edited"), (deleted, "deleted")) if items]
     if counts:
@@ -1295,6 +1527,104 @@ def bash_targets(command: str, cwd: Path) -> list[tuple[str, Path, str]]:
     return out
 
 
+def bash_dirs(command: str, cwd: Path) -> list[Path]:
+    """Folders a shell command creates: mkdir, git clone, git worktree add, cp -r into a new folder.
+    Paths with variables, globs or command substitution are skipped."""
+    text, _ = split_heredocs(command)
+    try:
+        toks = shell_tokens(text)
+    except ValueError:
+        return []
+    commands: list[list[str]] = [[]]
+    for t in toks:
+        if t in CMD_SEPARATORS:
+            commands.append([])
+        else:
+            commands[-1].append(t)
+    out: list[Path] = []
+
+    def plain(a: str) -> bool:
+        return bool(a) and not re.search(r"[$`*?{}~]", a)
+
+    for cmd in commands:
+        args: list[str] = []
+        i = 0
+        while i < len(cmd):  # drop redirections and their targets
+            if cmd[i] in FILE_REDIRECTS or cmd[i] in OTHER_REDIRECTS or cmd[i] in ("<<", "<<-"):
+                if args and len(args[-1]) == 1 and args[-1].isdigit():
+                    args.pop()
+                i += 2
+                continue
+            args.append(cmd[i])
+            i += 1
+        while args and (args[0] in CMD_WRAPPERS or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", args[0])):
+            args.pop(0)
+        if not args:
+            continue
+        name = os.path.basename(args[0]).lower()
+        rest = args[1:]
+        if name == "cd":
+            ops = [a for a in rest if not a.startswith("-")]
+            if len(ops) == 1 and plain(ops[0]):
+                cwd = Path(os.path.normpath(cwd / ops[0]))
+        elif name == "mkdir":
+            skip_next = False
+            for a in rest:
+                if skip_next:
+                    skip_next = False
+                elif a in ("-m", "--mode"):
+                    skip_next = True
+                elif not a.startswith("-") and plain(a):
+                    out.append(cwd / a)
+        elif name == "git" and rest:
+            # git [-C dir] clone|worktree ...
+            base = cwd
+            while rest and rest[0].startswith("-"):
+                if rest[0] == "-C" and len(rest) > 1 and plain(rest[1]):
+                    base = Path(os.path.normpath(cwd / rest[1]))
+                    rest = rest[2:]
+                elif rest[0] in ("-c", "--git-dir", "--work-tree") and len(rest) > 1:
+                    rest = rest[2:]
+                else:
+                    rest = rest[1:]
+            if not rest:
+                continue
+            value_opts = {"-b", "-B", "--branch", "--reason", "--depth", "-o", "--origin", "-c", "--config",
+                          "--reference", "--template", "--separate-git-dir", "-j", "--jobs", "--filter",
+                          "--shallow-since", "--shallow-exclude", "-u", "--upload-pack"}
+            sub, rest = rest[0], rest[1:]
+            if sub == "worktree" and rest[:1] == ["add"]:
+                rest = rest[1:]
+            elif sub != "clone":
+                continue
+            ops: list[str] = []
+            skip_next = False
+            for a in rest:
+                if skip_next:
+                    skip_next = False
+                elif a in value_opts:
+                    skip_next = True
+                elif not a.startswith("-"):
+                    ops.append(a)
+            if sub == "clone":
+                if len(ops) >= 2 and plain(ops[1]):
+                    out.append(base / ops[1])
+                elif len(ops) == 1 and plain(ops[0]):
+                    repo = re.sub(r"\.git$", "", ops[0].rstrip("/\\").replace("\\", "/").rsplit("/", 1)[-1]
+                                  .rsplit(":", 1)[-1])
+                    if repo:
+                        out.append(base / repo)
+            elif ops and plain(ops[0]):
+                out.append(base / ops[0])
+        elif name == "cp" and any(re.match(r"^-[A-Za-z]*[rRa]", a) or a in ("--recursive", "--archive")
+                                  for a in rest):
+            ops = [a for a in rest if not a.startswith("-")]
+            if len(ops) == 2 and plain(ops[0]) and plain(ops[1]) and (cwd / ops[0]).is_dir() \
+                    and not (cwd / ops[1]).exists():
+                out.append(cwd / ops[1])
+    return [Path(os.path.normpath(p)) for p in out]
+
+
 def handle_pre_bash(data: dict, cfg: dict) -> None:
     mode = cfg.get("bash_check", "warn")
     if mode not in ("report", "warn", "block") or (data.get("tool_name") or "Bash") != "Bash":
@@ -1334,6 +1664,23 @@ def handle_pre_bash(data: dict, cfg: dict) -> None:
             continue  # writing to an existing file is an edit
         for f in judge_new_file(target, rel, cfg, scratchpad, content, root):
             hits.append((rel, f))
+    for d in bash_dirs(command, cwd):
+        new_dir = first_missing(d)
+        if new_dir is None or norm(new_dir) in seen:
+            continue
+        seen.add(norm(new_dir))
+        inside = is_within(new_dir, root)
+        beside = (norm(new_dir.parent) == norm(root.parent)
+                  and family_key(new_dir.name, cfg) is not None
+                  and family_key(new_dir.name, cfg) == family_key(root.name, cfg))
+        if not (inside or beside):
+            continue
+        if scratchpad and is_within(new_dir, Path(scratchpad).resolve()):
+            continue
+        rel = rel_of(new_dir, root)
+        if any(skip_dir(p, cfg) for p in rel.split("/")[:-1] if p != ".."):
+            continue
+        hits += [(rel + "/", f) for f in judge_new_folder(new_dir, cfg)]
     if not hits:
         return
 
@@ -1341,7 +1688,7 @@ def handle_pre_bash(data: dict, cfg: dict) -> None:
     unattended = truthy_env("SPRAWL_GUARD_UNATTENDED") or bool(st.get("unattended"))
     prompt = st.get("prompt", "")
     for rel, f in hits:
-        named, asked = requested(root / rel, prompt, cfg)
+        named, asked = requested(root / rel.rstrip("/"), prompt, cfg)
         if f["mode"] == "deny" and f.get("soften", True) and (named or asked):
             f["mode"] = "confirm"
 
@@ -1354,16 +1701,22 @@ def handle_pre_bash(data: dict, cfg: dict) -> None:
     note: list[tuple[str, dict]] = []
     for rel, f in hits:
         sev = SEVERITY.get(f["mode"], 0)
+        # protected paths are blocked in every mode but report; so are new project-copy folders,
+        # which are cheap to ask about and expensive to clean up later
+        hard = mode == "block" or f["kind"] == "family"
         if f["kind"] == "protected" or (
-                mode == "block" and sev >= SEVERITY["confirm"] and not (unattended and f["mode"] == "confirm")):
-            stop.append((rel, f))  # protected paths are blocked in every mode but report
+                hard and sev >= SEVERITY["confirm"] and not (unattended and f["mode"] == "confirm")):
+            stop.append((rel, f))
         else:
             note.append((rel, f))
     if stop:
         asks = [f for _, f in stop if f["mode"] == "confirm"]
         text = " ".join(f"{f['issue']} {f['fix']}" for _, f in stop)
-        tail = (" Change the command so it follows the workspace rules (edit the original file, use the "
-                "scratchpad or the outputs folder).")
+        if all(f["kind"] == "family" for _, f in stop):
+            tail = " Change the command so the work goes into the existing project folder."
+        else:
+            tail = (" Change the command so it follows the workspace rules (edit the original file, use the "
+                    "scratchpad or the outputs folder).")
         if len(asks) == len(stop):  # only confirm-level findings: a retry gets a permission prompt
             tail += (" Do not decide this yourself: ask the user. If they want these files, run the same "
                      "command again; they will get a one-time permission prompt.")
@@ -1381,15 +1734,15 @@ def handle_pre_bash(data: dict, cfg: dict) -> None:
             if f["mode"] == "deny":
                 st.setdefault("blocked", {})[rel] = f["kind"]
         save_state(sid, st)
-        emit(pre_tool("deny", f"[{TAG}] This shell command creates files that break the workspace rules: "
-                              f"{text}{tail}"))
+        emit(pre_tool("deny", f"[{TAG}] This shell command creates files or folders that break the "
+                              f"workspace rules: {text}{tail}"))
         return
     for rel, f in note:
         record(cfg, root, sid, "bash", f["kind"], "unattended" if unattended and f["mode"] in ("confirm", "ask")
                else "warned", rel)
     text = " ".join(f"{f['issue']} {f['fix']}" for _, f in note)
     emit({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext":
-          f"[{TAG}] This shell command creates files that break the workspace rules: {text} "
+          f"[{TAG}] This shell command creates files or folders that break the workspace rules: {text} "
           "Unless the user asked for these files, change the command (edit the original file, use the "
           "scratchpad or the outputs folder), or clean up right after it runs."}})
 
@@ -1743,8 +2096,42 @@ def similar_groups(root: Path, rels: list[str], cfg: dict, deadline: float) -> l
     return groups
 
 
+def folder_families(scope: Path, cfg: dict) -> list[dict]:
+    """Sub-folders of `scope` that look like copies of one project: afcl/, afcl-baseline/, afcl2/."""
+    if SEVERITY.get(cfg.get("folder_families", "confirm"), 0) == 0:
+        return []
+    groups: dict[str, list[str]] = {}
+    for d in sub_dirs(scope, cfg):
+        key = family_key(d, cfg)
+        if key:
+            groups.setdefault(key, []).append(d)
+    out: list[dict] = []
+    for key, members in sorted(groups.items()):
+        if len(members) < 2:
+            continue
+        folders = []
+        for d in members:
+            info: dict = {"path": d}
+            try:
+                info["modified"] = datetime.fromtimestamp((scope / d).stat().st_mtime).strftime("%Y-%m-%d")
+            except OSError:
+                pass
+            info["git"] = (scope / d / ".git").exists()
+            folders.append(info)
+        out.append({"name": key, "main": next((d for d in members if d.lower() == key), None),
+                    "folders": folders})
+    return out
+
+
 def tidy_scan(root: Path, scope: Path, cfg: dict) -> dict:
-    """Existing sprawl under `scope`: versioned/backup groups, near-copies, one-off scripts, reports."""
+    """Existing sprawl under `scope`: project-copy folders, versioned/backup groups, near-copies,
+    one-off scripts, reports. In a folder that holds several projects only the folders are checked."""
+    families = folder_families(scope, cfg)
+    ws = workspace_info(scope, cfg) if norm(scope) == norm(root) else None
+    if ws is not None:
+        return {"root": str(root), "scope": ".", "scanned": 0, "complete": True, "git": False,
+                "workspace": True, "protected_skipped": 0, "families": families,
+                "versioned": [], "near_copies": [], "oneoffs": [], "reports": []}
     files, complete = scan_files(root, cfg, budget=20.0)
     scope_rel = rel_of(scope, root).strip("/")
     if scope_rel in ("", "."):
@@ -1823,8 +2210,8 @@ def tidy_scan(root: Path, scope: Path, cfg: dict) -> dict:
 
     return {
         "root": str(root), "scope": scope_rel or ".", "scanned": len(rels), "complete": complete,
-        "git": tracked is not None, "protected_skipped": len(protected),
-        "versioned": versioned, "near_copies": near, "oneoffs": oneoffs, "reports": reports,
+        "git": tracked is not None, "workspace": False, "protected_skipped": len(protected),
+        "families": families, "versioned": versioned, "near_copies": near, "oneoffs": oneoffs, "reports": reports,
     }
 
 
@@ -1839,13 +2226,27 @@ def format_tidy(res: dict) -> str:
             bits.append("untracked")
         return f"{f['path']}  ({', '.join(bits)})" if bits else f["path"]
 
-    out = [f"Scanned {res['scanned']} files in '{res['scope']}' "
-           f"({'git repo' if res['git'] else 'not a git repo'})."]
+    if res.get("workspace"):
+        out = [f"'{res['root']}' holds several projects, so only its project folders were checked. "
+               "Run /tidy inside a project to check its files."]
+    else:
+        out = [f"Scanned {res['scanned']} files in '{res['scope']}' "
+               f"({'git repo' if res['git'] else 'not a git repo'})."]
     if not res["complete"]:
         out.append("Note: the scan stopped early (very large folder); run /tidy on a subfolder for full results.")
     if res["protected_skipped"]:
         out.append(f"{res['protected_skipped']} file(s) in protected paths were skipped and must not be changed.")
     n = 0
+    if res.get("families"):
+        out += ["", "Project-copy folders (move them into one project folder, or turn them into branches):"]
+        for g in res["families"]:
+            n += 1
+            main = f"main folder '{g['main']}/'" if g["main"] else "no folder named just '" + g["name"] + "'"
+            out.append(f"  {n}. '{g['name']}': {len(g['folders'])} folders, {main}")
+            for f in g["folders"]:
+                bits = [b for b in (f"modified {f['modified']}" if f.get("modified") else "",
+                                    "git repo" if f.get("git") else "") if b]
+                out.append(f"       {f['path']}/" + (f"  ({', '.join(bits)})" if bits else ""))
     if res["versioned"]:
         out += ["", "Versioned copies and backups (merge into one file):"]
         for g in res["versioned"]:
@@ -2004,6 +2405,104 @@ def run_stats(argv: list[str]) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# doctor: is sprawl-guard installed and running here, and why is a turn summary missing
+# ---------------------------------------------------------------------------
+
+def file_mentions(path: Path, *needles: str) -> bool:
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return any(n in text for n in needles)
+
+
+def doctor_report(root: Path) -> list[str]:
+    cfg = load_config(root)
+    home = guard_home()
+    out = [f"sprawl-guard {VERSION}, Python {sys.version.split()[0]} ({sys.executable})"]
+
+    # install
+    found: list[str] = []
+    if os.environ.get("CLAUDE_PLUGIN_ROOT"):
+        found.append("plugin (running from it now)")
+    elif file_mentions(home / "plugins" / "installed_plugins.json", "sprawl-guard") or \
+            file_mentions(home / "settings.json", '"sprawl-guard@'):
+        found.append("plugin")
+    if file_mentions(home / "settings.json", "sprawl_guard.py"):
+        found.append(f"manual, all projects ({home / 'settings.json'})")
+    for name in ("settings.local.json", "settings.json"):
+        if file_mentions(root / ".claude" / name, "sprawl_guard.py"):
+            found.append(f"manual, this project ({root / '.claude' / name})")
+    if not found:
+        out.append("Install: no hooks found in your Claude Code settings. Install the plugin or run install.py.")
+    else:
+        out.append("Install: " + "; ".join(found))
+        if len(found) > 1 and any(f.startswith("plugin") for f in found):
+            out.append("  Both the plugin and a manual install are active; every hook runs twice. Keep one.")
+
+    # config
+    gpath, ppath = config_paths(root)
+    state = "off" if not cfg.get("enabled", True) else cfg.get("profile", "default")
+    out.append(f"Config: profile {state}, turn_check {cfg.get('turn_check')}; global file "
+               f"{gpath if gpath.exists() else 'none'}; project file {ppath if ppath.exists() else 'none'}")
+    if os.environ.get("SPRAWL_GUARD", "").lower() in ("off", "0", "false", "disabled"):
+        out.append("  SPRAWL_GUARD=off is set in this shell: the hooks do nothing.")
+
+    # folder
+    ws = workspace_info(root, cfg)
+    if ws is not None:
+        fam = "; ".join(f"'{k}': {len(v)} folders" for k, v in sorted(ws["families"].items(),
+                                                                       key=lambda kv: -len(kv[1]))[:3])
+        out.append(f"Folder: {root} holds {len(ws['projects'])} project folder(s)"
+                   + (f" ({fam})" if fam else "")
+                   + ". Start Claude Code inside one project for the full checks.")
+    else:
+        out.append(f"Folder: {root} ({'git repo' if in_git_repo(root) else 'not a git repo'})")
+
+    # scan
+    if cfg.get("turn_check", "summary") == "off":
+        out.append("Turn summary: off (turn_check is off).")
+    else:
+        _, complete = scan_files(root, cfg)
+        info = dict(LAST_SCAN)
+        if complete:
+            out.append(f"Turn summary scan: {info.get('files', 0)} files in {info.get('seconds', 0)} s. "
+                       "The summary shows whenever a turn creates, edits or deletes files.")
+        else:
+            why = (f"over {MAX_SCAN_FILES:,} files" if info.get("stopped") == "files"
+                   else "it takes longer than 3 seconds")
+            out.append(f"Turn summary scan: stops early here ({why}), so no summary is shown in this folder. "
+                       "Start Claude Code inside the project folder, or add big data folders to .gitignore "
+                       "(in a git repo) or to ignore_dirs.")
+
+    # last hook runs
+    try:
+        with open(heartbeat_path(), encoding="utf-8") as f:
+            beats = json.load(f)
+    except (OSError, ValueError):
+        beats = {}
+    if isinstance(beats, dict) and beats:
+        for event in ("session-start", "stop"):
+            b = beats.get(event)
+            if isinstance(b, dict):
+                out.append(f"Last {event} hook: {b.get('t', '?')} in {b.get('root', '?')} ({b.get('result', '')})")
+    else:
+        out.append("Last hook runs: none recorded (recorded since v0.7.0). If you have used Claude Code since "
+                   "updating, the hooks are not running: run /hooks in Claude Code and check for sprawl-guard.")
+    return out
+
+
+def run_doctor(argv: list[str]) -> int:
+    try:
+        sys.stdout.reconfigure(errors="replace")
+    except (AttributeError, ValueError):
+        pass
+    root = Path(os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()).resolve()
+    print("\n".join(doctor_report(root)))
+    return 0
+
+
 HANDLERS = {
     "pre-write": handle_pre_write,
     "pre-bash": handle_pre_bash,
@@ -2014,7 +2513,8 @@ HANDLERS = {
     "stop": handle_stop,
 }
 
-COMMANDS = {"tidy": run_tidy, "profile": run_profile, "prose": run_prose, "stats": run_stats}
+COMMANDS = {"tidy": run_tidy, "profile": run_profile, "prose": run_prose, "stats": run_stats,
+            "doctor": run_doctor}
 
 
 def main() -> int:
