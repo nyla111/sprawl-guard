@@ -14,14 +14,19 @@ however deep the session is. The checks run locally, cost no tokens, and make no
   into one notes file instead of new reports.
 - Applies the same rules to files created by shell commands (`>`, `tee`, `touch`, `cp`,
   `python -c "open(..., 'w')"`).
+- Keeps one project in one folder: a new `afcl-dro/` next to `afcl/` and `afcl-baseline/`
+  (from a file write, `mkdir`, `git clone`, `git worktree add` or `cp -r`) needs your OK, with
+  `afcl/dro/` or a git branch offered instead.
 - Gives Claude the workspace rules and a list of existing files at every session start, and the
-  same rules to subagents.
+  same rules to subagents. Started in a folder that holds several projects (such as your home
+  folder), Claude gets the list of project folders instead and is told to work inside one.
 - Counts the files created, edited and deleted at the end of each turn, including changes made
   through shell commands.
 - Checks the docs Claude writes for wording that reads as machine-written (em dashes,
   "not X, but Y" frames, stock phrases) and asks it to rewrite those spots.
 - `/tidy` cleans up sprawl that already exists, with your approval for every change.
 - `/sprawl-stats` shows what was caught per rule, including blocked files created anyway.
+- `/sprawl-doctor` checks that the hooks run, and says why the turn summary is missing if it is.
 
 ## Install
 
@@ -59,8 +64,9 @@ Use one install method, not both.
 | `/tidy [folder]` | `/sprawl-guard:tidy` | Lists existing sprawl and merges or removes it with you, one group at a time, after a local git checkpoint |
 | `/sprawl [profile] [--global]` | `/sprawl-guard:sprawl` | Shows or sets the profile: `relaxed`, `default`, `strict` or `off` |
 | `/sprawl-stats [--days N]` | `/sprawl-guard:sprawl-stats` | Warnings and blocks per rule, blocked files created anyway, prose findings (last 30 days) |
+| `/sprawl-doctor` | `/sprawl-guard:sprawl-doctor` | Install check, last hook runs, and whether the turn summary works in this folder |
 
-From a terminal: `python3 sprawl_guard.py tidy`, `profile`, `stats` or `prose FILE...`. The
+From a terminal: `python3 sprawl_guard.py tidy`, `profile`, `stats`, `doctor` or `prose FILE...`. The
 `prose` command exits with 1 when it finds something, so it works in CI.
 
 ## Rules for new files
@@ -82,6 +88,7 @@ you), `ask` (permission prompt), `warn` (allowed with a note) or `off`.
 | `generic_names` | `utils2`, `misc`, dates in names | `deny` |
 | `outputs_files` | `model.pt`, `train.log` outside `outputs/` | `warn`: save under `outputs/<run>/` |
 | `root_files` | new code at the root when `src/` exists | `off` |
+| `folder_families` | new `afcl-dro/` next to `afcl/`, `afcl-baseline/` | `confirm`: `afcl/dro/` or a git branch |
 | `file_budget` | more than 10 new files in a session | `ask` |
 
 If you name the file in your prompt or ask for "a new version" or "a separate file", `deny`
@@ -89,7 +96,11 @@ becomes `confirm`, so you decide. Backups and protected paths stay denied.
 
 Files created by shell commands go through the same rules (`bash_check`). In the default `warn`
 mode Claude gets a note before the command runs; `block` turns `deny` and `confirm` into blocks.
-Writes into protected paths are blocked in both modes.
+Writes into protected paths and new project-copy folders are blocked in both modes.
+
+`folder_families` groups folders by the first word of their name (`afcl`, `afcl-dro`, `afcl2`).
+Common words such as `data`, `src` or `results` never form a group; add your own to
+`family_ignore`. It also checks new folders next to the project you started Claude Code in.
 
 Editing existing files outside protected paths is always allowed, as are standard repo files (README, LICENSE,
 CHANGELOG, CLAUDE.md, ...) and anything in the scratchpad, `.git`, `node_modules`, `venv` and
@@ -114,6 +125,7 @@ including the word lists, are at the top of `sprawl_guard.py`.
 | `git_checkpoint` | `true` | Commit the original locally before Claude merges into it (never pushes) |
 | `turn_check` | `summary` | End-of-turn message: `summary`, `list` (with file names), `force` (Claude must clean up first) or `off` |
 | `reminder` | `session` | When Claude gets the rules: every session start, only after `compact`, `always`, or `off` |
+| `workspace_check` | `true` | Started in a folder with 3+ projects (or your home folder): list them for Claude and tell you once |
 | `file_index` | `true` | List existing files at session start (folder counts above 300 files) |
 | `prose` | `warn` | Prose check: `warn`, `strict` or `off` |
 | `prose_allow` | `[]` | Words never flagged, e.g. `["seamless"]` |
@@ -131,6 +143,10 @@ flagged. It removes common surface patterns; it does not make text undetectable.
 - One session: start Claude Code with `SPRAWL_GUARD=off`.
 - One project: `/sprawl off`.
 - Uninstall: `/plugin uninstall sprawl-guard`, or `python3 install.py --uninstall`.
+
+**No turn summary?** The summary is skipped in folders too big to scan quickly (over 50,000
+files or 3 seconds), which usually means Claude Code was started in your home folder. It now
+says so once per session. `/sprawl-doctor` shows the cause on your machine.
 
 ## Limits
 

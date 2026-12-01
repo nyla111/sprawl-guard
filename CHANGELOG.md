@@ -1,5 +1,33 @@
 # Changelog
 
+## v0.7.0 - unreleased
+
+**Manual installs: re-run the installer after updating** (`python3 install.py`, plus
+`--project PATH` if you installed per project) to get the `/sprawl-doctor` command, then
+restart Claude Code.
+
+Added:
+- Folder families (`folder_families`, default `confirm`): a new folder such as `afcl-dro/` next to
+  `afcl/` and `afcl-baseline/` needs your OK, with `afcl/dro/` or a git branch offered instead.
+  Checked for file writes and for `mkdir`, `git clone`, `git worktree add` and `cp -r`, also for
+  new folders next to the project root (`../afcl-dro`). In the shell check these are blocked in
+  `warn` mode too. `strict` sets `deny`, `relaxed` sets `warn`. `family_ignore` adds prefixes
+  that never form a group.
+- Workspace folders (`workspace_check`, default on): when Claude Code starts in your home folder
+  or a folder with 3 or more projects, Claude gets the project folders grouped by name and is
+  told to work inside the existing one; you get one line saying the checks work best inside a
+  project. The file index is skipped there.
+- `/tidy` in such a folder lists project-copy folders and helps move them into one project
+  folder, after asking about running jobs and uncommitted changes.
+- `/sprawl-doctor` and `sprawl_guard.py doctor`: install check (plugin or manual, both at once),
+  config, whether the turn summary works in this folder, and the last session-start and stop
+  hook runs.
+
+Fixed:
+- The turn summary no longer disappears without a word when the folder is too big to scan
+  (over 50,000 files or 3 seconds). It says so once per session and suggests starting Claude
+  Code inside the project.
+
 ## v0.6.0 - unreleased
 
 **Manual installs: re-run the installer after updating** (`python3 install.py`, plus
